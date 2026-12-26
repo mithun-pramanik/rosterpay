@@ -1,7 +1,6 @@
 // ============ LOCAL STORAGE KEYS ============
 const WS_KEY = "rosterpay_workspace"
 const MONTHS_KEY = "rosterpay_months"
-const QUEUE_KEY = "rosterpay_queue"
 
 // ============ TYPES ============
 export type RosterDay = {
@@ -65,12 +64,10 @@ let workspace: Workspace | null = null
 
 // ============ INIT / LOAD ============
 export function initStore(): Workspace {
-  // Try to load workspace from localStorage
   const saved = getStorage<Workspace>(WS_KEY, createEmptyWorkspace())
   if (saved && saved.id && saved.employees) {
     workspace = saved
   } else {
-    // First run: create fresh workspace
     workspace = createEmptyWorkspace()
     saveWorkspace()
   }
@@ -150,7 +147,6 @@ export function verifyPin(pin: string, storedHash: string, salt: string): boolea
   return hashPin(pin, salt) === storedHash
 }
 
-// Set/change PIN
 export function setPin(pin: string): void {
   if (!workspace) return
   const salt = crypto.randomUUID().slice(0, 8)
@@ -161,9 +157,8 @@ export function setPin(pin: string): void {
   saveWorkspace()
 }
 
-// Verify entered PIN
 export function checkPin(pin: string): boolean {
-  if (!workspace?.settings?.pinHash) return true // no PIN set
+  if (!workspace?.settings?.pinHash) return true
   return verifyPin(pin, workspace.settings.pinHash, workspace.settings.salt ?? "")
 }
 
@@ -198,23 +193,38 @@ export function deleteMonth(ym: string): void {
   }
 }
 
-// ============ SYNC / OFFLINE QUEUE ============
-let localQueue: Array<{ type: "create"|"update"|"delete", path: string, data?: any }> = []
-
-export function queueWrite(op: { type: "create"|"update"|"delete", path: string, data?: any }) {
-  localQueue.push(op)
-  setStorage(QUEUE_KEY, localQueue)
+// ============ BACKUP EXPORT & IMPORT (Cross-machine Windows ⇄ Mac) ============
+export function exportBackupJson(): string {
+  const ws = getStorage(WS_KEY, null)
+  const months = getStorage(MONTHS_KEY, {})
+  const backup = {
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    workspace: ws,
+    months: months,
+  }
+  return JSON.stringify(backup, null, 2)
 }
 
-export function flushQueue(): void {
-  // In local-storage-only mode, queue is just persisted; no remote sync needed
-  setStorage(QUEUE_KEY, [])
+export function importBackupJson(jsonString: string): boolean {
+  try {
+    const data = JSON.parse(jsonString)
+    if (!data || typeof data !== "object" || !data.workspace) return false
+    setStorage(WS_KEY, data.workspace)
+    if (data.months && typeof data.months === "object") {
+      setStorage(MONTHS_KEY, data.months)
+    }
+    workspace = data.workspace
+    return true
+  } catch {
+    return false
+  }
 }
 
-// ============ ONLINE TRACKER (no-op in local mode) ============
-export function setupOnlineTracker(): void {
-  // No-op: everything stays in localStorage, no cloud to sync with
-}
+// ============ SYNC / QUEUE (No-op desktop mode) ============
+export function queueWrite() {}
+export function flushQueue() {}
+export function setupOnlineTracker() {}
 
 // ============ EXCEL EXPORT ============
 export async function exportExcel(salaryRows: any[], filename = "roster"): Promise<void> {
@@ -223,7 +233,6 @@ export async function exportExcel(salaryRows: any[], filename = "roster"): Promi
   const salarySheet = XLSX.utils.json_to_sheet(salaryRows)
   XLSX.utils.book_append_sheet(workbook, salarySheet, "Salary Summary")
 
-  // Simplified: just export salary data for now
   const out = XLSX.write(workbook, { bookType: "xlsx", type: "array" })
   const blob = new Blob([out], { type: "application/octet-stream" })
   const url = URL.createObjectURL(blob)

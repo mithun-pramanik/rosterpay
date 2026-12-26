@@ -1,0 +1,19 @@
+appId: com.rosterpay.app
+productName: RosterPay
+directories:
+  output: dist-electron
+files:
+  - dist/**/*
+  - electron/**/*
+  - package.json
+mac:
+  target:
+    - zip
+    - dmg
+  category: public.app-category.finance
+win:
+  target:
+    - portable
+artifactName: ${productName}-${version}-${os}-${arch}.${ext}
+extraMetadata:
+  main: electron/main.js

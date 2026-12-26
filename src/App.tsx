@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react"
+import { useState, useEffect, useRef } from "react"
 import {
   initStore,
   getWorkspace,
@@ -10,6 +10,8 @@ import {
   loadMonth,
   saveMonth,
   exportExcel,
+  exportBackupJson,
+  importBackupJson,
 } from "./store"
 import type { Employee, RosterDay } from "./store"
 import "./index.css"
@@ -24,7 +26,7 @@ type SalaryRow = {
 }
 
 export default function App() {
-  // ===== All hooks at the top — never after a conditional return (Rules of Hooks) =====
+  // ===== All hooks at top — Rules of Hooks =====
   const [ready, setReady] = useState(false)
   const [pinValid, setPinValid] = useState(false)
   const [pin, setPinInput] = useState("")
@@ -37,6 +39,7 @@ export default function App() {
   })
   const [roster, setRoster] = useState<Record<string, Record<string, RosterDay>>>({})
   const [salaryRows, setSalaryRows] = useState<SalaryRow[]>([])
+  const fileInputRef = useRef<HTMLInputElement>(null)
 
   // Init store once on mount
   useEffect(() => {
@@ -80,7 +83,7 @@ export default function App() {
     const rate = Number(window.prompt("Hourly rate:", "25") ?? "25")
     const id = addEmployee({
       name,
-      code: `E${getWorkspace()?.employees.length ?? 0}1`,
+      code: `E${(getWorkspace()?.employees.length ?? 0) + 1}`,
       hourlyRate: isNaN(rate) ? 25 : rate,
       active: true,
       joined: new Date().toISOString().slice(0, 10),
@@ -90,6 +93,7 @@ export default function App() {
   }
 
   const handleRemoveEmployee = (id: string) => {
+    if (!window.confirm("Remove this employee?")) return
     removeEmployee(id)
     setEmployeesState(getWorkspace()?.employees ?? [])
   }
@@ -168,6 +172,37 @@ export default function App() {
     setMessage(`Exported ${rows.length} employees to Excel.`)
   }
 
+  const handleExportBackup = () => {
+    const json = exportBackupJson()
+    const blob = new Blob([json], { type: "application/json" })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement("a")
+    a.href = url
+    a.download = `rosterpay-backup-${new Date().toISOString().slice(0, 10)}.json`
+    a.click()
+    URL.revokeObjectURL(url)
+    setMessage("Backup JSON exported successfully.")
+  }
+
+  const handleImportBackup = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    if (!file) return
+    const reader = new FileReader()
+    reader.onload = event => {
+      const content = event.target?.result as string
+      if (importBackupJson(content)) {
+        const ws = getWorkspace()
+        if (ws) setEmployeesState(ws.employees)
+        setRoster(loadMonth(currentMonth).days)
+        setMessage("Backup restored successfully!")
+      } else {
+        setMessage("Failed to import backup: invalid format.")
+      }
+    }
+    reader.readAsText(file)
+    e.target.value = ""
+  }
+
   const daysInMonth = () => {
     const [y, m] = currentMonth.split("-").map(Number)
     return new Date(y, m, 0).getDate()
@@ -178,30 +213,44 @@ export default function App() {
 
   const hasPin = !!getWorkspace()?.settings?.pinHash
 
+  // --- Animated Liquid Glass backdrop ---
+  const backdrop = (
+    <div className="backdrop-scene">
+      <div className="blob blob-indigo" />
+      <div className="blob blob-cyan" />
+      <div className="blob blob-pink" />
+      <div className="blob blob-teal" />
+    </div>
+  )
+
   // --- PIN gate ---
   if (!pinValid) {
     return (
-      <div className="min-h-screen bg-gray-100 flex items-center justify-center p-4">
-        <div className="bg-white p-8 rounded-lg shadow max-w-sm w-full">
-          <h1 className="text-2xl font-bold mb-1 text-center">RosterPay</h1>
-          <p className="text-gray-500 text-sm mb-6 text-center">
-            {hasPin ? "Enter your PIN to continue" : "Set a 4-digit PIN to protect your data"}
+      <div className="relative min-h-screen flex items-center justify-center p-4">
+        {backdrop}
+        <div className="relative z-10 glass-panel p-8 max-w-sm w-full text-center">
+          <div className="w-12 h-12 mx-auto mb-4 rounded-2xl bg-gradient-to-br from-cyan-400/30 to-indigo-500/30 border border-white/20 flex items-center justify-center shadow-lg">
+            <span className="text-xl">🔒</span>
+          </div>
+          <h1 className="text-2xl font-bold text-title mb-1">RosterPay</h1>
+          <p className="text-subtle text-xs mb-6">
+            {hasPin ? "Enter your 4-digit security PIN" : "Set a 4-digit PIN for your local workspace"}
           </p>
-          {message && <p className="mb-4 text-red-600 text-sm text-center">{message}</p>}
+          {message && <p className="mb-4 text-red-400 text-xs">{message}</p>}
           <input
             value={pin}
             onChange={e => setPinInput(e.target.value.replace(/\D/g, "").slice(0, 4))}
             type="password"
             inputMode="numeric"
-            className="w-full px-3 py-2 border rounded mb-4 text-center text-2xl tracking-[0.5em]"
+            className="glass-input w-full text-center text-2xl tracking-[0.6em] mb-4"
             placeholder="••••"
             autoFocus
           />
           <button
             onClick={() => { hasPin ? handleVerify(pin) : handleSetPin(pin); setPinInput("") }}
-            className="w-full bg-blue-600 text-white py-2 rounded hover:bg-blue-700"
+            className="glass-btn glass-btn-accent w-full justify-center py-2.5 text-sm font-semibold"
           >
-            {hasPin ? "Verify" : "Set PIN"}
+            {hasPin ? "Unlock Workspace" : "Set PIN & Start"}
           </button>
         </div>
       </div>
@@ -219,163 +268,198 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-gray-100 p-4 sm:p-6">
-      <div className="max-w-7xl mx-auto">
-        <header className="flex flex-wrap items-center gap-3 mb-6">
-          <h1 className="text-2xl font-bold">RosterPay</h1>
-          <select
-            value={currentMonth}
-            onChange={e => setCurrentMonth(e.target.value)}
-            className="border rounded py-2 px-3 bg-white"
-          >
-            {monthOptions.map(ym => (
-              <option key={ym} value={ym}>{ym}</option>
-            ))}
-          </select>
-          <button
-            onClick={handleExport}
-            className="bg-purple-600 text-white px-4 py-2 rounded hover:bg-purple-700"
-          >
-            Export Excel
-          </button>
-          <button
-            onClick={() => { setPinValid(false); setPinInput("") }}
-            className="ml-auto bg-gray-300 text-gray-800 px-4 py-2 rounded hover:bg-gray-400"
-          >
-            Lock
-          </button>
+    <div className="relative min-h-screen p-4 sm:p-6">
+      {backdrop}
+      <div className="relative z-10 max-w-7xl mx-auto space-y-6">
+        {/* Header toolbar */}
+        <header className="glass-panel px-6 py-4 flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-3">
+            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-cyan-400/30 to-indigo-500/30 border border-white/20 flex items-center justify-center text-sm font-bold shadow">
+              RP
+            </div>
+            <div>
+              <h1 className="text-xl font-bold text-title">RosterPay</h1>
+              <p className="text-[11px] text-subtle">Desktop Edition • Local Workspace</p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            <select
+              value={currentMonth}
+              onChange={e => setCurrentMonth(e.target.value)}
+              className="glass-input py-1.5 px-3 text-xs cursor-pointer"
+            >
+              {monthOptions.map(ym => (
+                <option key={ym} value={ym} className="bg-[#121218] text-white">
+                  Month: {ym}
+                </option>
+              ))}
+            </select>
+
+            <button onClick={handleAddEmployee} className="glass-btn glass-btn-accent text-xs">
+              + Employee
+            </button>
+
+            <button onClick={handleExport} className="glass-btn text-xs">
+              📊 Export Excel
+            </button>
+
+            <button onClick={handleExportBackup} className="glass-btn text-xs" title="Export backup JSON to transfer to Mac/Windows">
+              💾 Export Backup
+            </button>
+
+            <button onClick={() => fileInputRef.current?.click()} className="glass-btn text-xs" title="Restore backup JSON from another device">
+              📂 Import Backup
+            </button>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".json"
+              onChange={handleImportBackup}
+              className="hidden"
+            />
+
+            <button
+              onClick={() => { setPinValid(false); setPinInput("") }}
+              className="glass-btn glass-btn-danger text-xs ml-auto"
+            >
+              Lock
+            </button>
+          </div>
         </header>
 
         {message && (
-          <p className="mb-4 text-green-700 bg-green-50 border border-green-200 rounded px-3 py-2 text-sm">
-            {message}
-          </p>
+          <div className="glass-panel px-4 py-3 text-xs flex items-center justify-between border-cyan-500/30 bg-cyan-500/10">
+            <span>{message}</span>
+            <button onClick={() => setMessage(null)} className="text-cyan-300 hover:text-white font-bold ml-2">✕</button>
+          </div>
         )}
 
-        <button
-          onClick={handleAddEmployee}
-          className="bg-green-600 text-white px-4 py-2 rounded hover:bg-green-700 mb-4"
-        >
-          + Add Employee
-        </button>
-
-        {/* Roster grid */}
-        <div className="bg-white rounded-lg shadow overflow-x-auto mb-8">
-          <table className="text-sm">
-            <thead>
-              <tr className="bg-gray-100">
-                <th className="p-2 text-left sticky left-0 bg-gray-100">Employee</th>
-                <th className="p-2">Rate</th>
-                {Array.from({ length: ndays }, (_, i) => (
-                  <th key={i} className="p-1 w-8 text-center">{i + 1}</th>
-                ))}
-                <th className="p-2">Reg</th>
-                <th className="p-2">OT</th>
-                <th className="p-2">Gross</th>
-              </tr>
-            </thead>
-            <tbody>
-              {employees.filter(e => e.active).map(emp => {
-                let reg = 0, ot = 0
-                const days = roster[emp.id] ?? {}
-                for (const k of Object.keys(days)) {
-                  const h = computeHours(days[k])
-                  reg += h.reg
-                  ot += h.ot
-                }
-                const gross = reg * emp.hourlyRate + ot * emp.hourlyRate * otMult
-                return (
-                  <tr key={emp.id} className="border-t">
-                    <td className="p-2 sticky left-0 bg-white font-medium whitespace-nowrap">
-                      {emp.name}
-                      <button
-                        onClick={() => handleRemoveEmployee(emp.id)}
-                        className="ml-2 text-red-500 text-xs hover:underline"
-                        title="Remove employee"
-                      >
-                        ✕
-                      </button>
-                    </td>
-                    <td className="p-1">
-                      <input
-                        type="number"
-                        value={emp.hourlyRate}
-                        onChange={e => handleRateChange(emp.id, Number(e.target.value))}
-                        className="w-16 border rounded px-1 py-0.5"
-                        min={0}
-                      />
-                    </td>
-                    {Array.from({ length: ndays }, (_, i) => {
-                      const dkey = String(i + 1)
-                      const d = days[dkey]
-                      const bg =
-                        d?.shift === "Day" ? "bg-green-100"
-                        : d?.shift === "Night" ? "bg-indigo-100"
-                        : d?.shift === "Off" ? "bg-gray-200"
-                        : d?.shift === "Leave" ? "bg-yellow-100"
-                        : ""
-                      return (
-                        <td key={i} className={`p-0 border-l text-center ${bg}`}>
-                          <select
-                            value={d?.shift ?? ""}
-                            onChange={e => applyPreset(emp.id, dkey, e.target.value)}
-                            className="w-8 text-[10px] bg-transparent cursor-pointer outline-none"
-                            title={d ? `${d.in}-${d.out}` : "Set shift"}
-                          >
-                            <option value=""></option>
-                            <option value="Day">D</option>
-                            <option value="Night">N</option>
-                            <option value="Off">O</option>
-                            <option value="Leave">L</option>
-                          </select>
-                        </td>
-                      )
-                    })}
-                    <td className="p-2 text-center font-mono">{reg.toFixed(1)}</td>
-                    <td className="p-2 text-center font-mono">{ot.toFixed(1)}</td>
-                    <td className="p-2 text-center font-mono font-bold">
-                      {gross.toFixed(2)}
-                    </td>
-                  </tr>
-                )
-              })}
-              {employees.filter(e => e.active).length === 0 && (
-                <tr>
-                  <td colSpan={ndays + 5} className="p-6 text-center text-gray-400">
-                    No employees yet — click "+ Add Employee"
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-
-        {/* Salary summary */}
-        {salaryRows.length > 0 && (
-          <div className="bg-white rounded-lg shadow p-4">
-            <h2 className="text-lg font-semibold mb-2">Salary Summary (last export)</h2>
-            <table className="text-sm">
+        {/* Roster Grid Panel */}
+        <div className="glass-panel overflow-hidden p-1">
+          <div className="overflow-x-auto max-h-[62vh]">
+            <table className="glass-table">
               <thead>
-                <tr className="bg-gray-100">
-                  <th className="p-2 text-left">Employee</th>
-                  <th className="p-2">Regular</th>
-                  <th className="p-2">OT</th>
-                  <th className="p-2">Rate</th>
-                  <th className="p-2">Gross</th>
+                <tr>
+                  <th className="sticky-col text-left pl-3">Employee</th>
+                  <th>Rate</th>
+                  {Array.from({ length: ndays }, (_, i) => (
+                    <th key={i} className="w-8 text-center text-[11px] font-mono-num">{i + 1}</th>
+                  ))}
+                  <th className="px-2">Reg</th>
+                  <th className="px-2">OT</th>
+                  <th className="px-3">Gross</th>
                 </tr>
               </thead>
               <tbody>
-                {salaryRows.map((r, i) => (
-                  <tr key={i} className="border-t">
-                    <td className="p-2">{r.Employee}</td>
-                    <td className="p-2 text-center font-mono">{r.RegularHrs}</td>
-                    <td className="p-2 text-center font-mono">{r.OTHrs}</td>
-                    <td className="p-2 text-center font-mono">{r.Rate}</td>
-                    <td className="p-2 text-center font-mono font-bold">{r.Gross}</td>
+                {employees.filter(e => e.active).map(emp => {
+                  let reg = 0, ot = 0
+                  const days = roster[emp.id] ?? {}
+                  for (const k of Object.keys(days)) {
+                    const h = computeHours(days[k])
+                    reg += h.reg
+                    ot += h.ot
+                  }
+                  const gross = reg * emp.hourlyRate + ot * emp.hourlyRate * otMult
+                  return (
+                    <tr key={emp.id}>
+                      <td className="sticky-col pl-3 font-medium whitespace-nowrap">
+                        <div className="flex items-center justify-between gap-2 py-1">
+                          <span className="text-white text-xs">{emp.name}</span>
+                          <button
+                            onClick={() => handleRemoveEmployee(emp.id)}
+                            className="text-red-400/70 hover:text-red-300 text-xs px-1"
+                            title="Remove"
+                          >
+                            ✕
+                          </button>
+                        </div>
+                      </td>
+                      <td className="p-1">
+                        <input
+                          type="number"
+                          value={emp.hourlyRate}
+                          onChange={e => handleRateChange(emp.id, Number(e.target.value))}
+                          className="glass-input w-16 text-center text-xs py-1 px-1 font-mono-num"
+                          min={0}
+                        />
+                      </td>
+                      {Array.from({ length: ndays }, (_, i) => {
+                        const dkey = String(i + 1)
+                        const d = days[dkey]
+                        const shiftClass =
+                          d?.shift === "Day" ? "shift-day"
+                          : d?.shift === "Night" ? "shift-night"
+                          : d?.shift === "Off" ? "shift-off"
+                          : d?.shift === "Leave" ? "shift-leave"
+                          : ""
+                        return (
+                          <td key={i} className={`p-0 border-l border-white/5 text-center ${shiftClass}`}>
+                            <select
+                              value={d?.shift ?? ""}
+                              onChange={e => applyPreset(emp.id, dkey, e.target.value)}
+                              className="day-select font-semibold"
+                              title={d?.shift ? `${d.shift} (${d.in || '09:00'}-${d.out || '17:00'})` : "Click to select shift"}
+                            >
+                              <option value=""></option>
+                              <option value="Day">D</option>
+                              <option value="Night">N</option>
+                              <option value="Off">O</option>
+                              <option value="Leave">L</option>
+                            </select>
+                          </td>
+                        )
+                      })}
+                      <td className="p-2 text-center font-mono-num text-xs">{reg.toFixed(1)}</td>
+                      <td className="p-2 text-center font-mono-num text-xs">{ot.toFixed(1)}</td>
+                      <td className="p-2 text-center font-mono-num text-xs font-bold text-cyan-300">
+                        {gross.toFixed(2)}
+                      </td>
+                    </tr>
+                  )
+                })}
+                {employees.filter(e => e.active).length === 0 && (
+                  <tr>
+                    <td colSpan={ndays + 5} className="py-12 text-center text-subtle text-xs">
+                      No active employees yet. Click <span className="text-cyan-400 font-medium">+ Employee</span> above to get started.
+                    </td>
                   </tr>
-                ))}
+                )}
               </tbody>
             </table>
+          </div>
+        </div>
+
+        {/* Salary summary table if exported or available */}
+        {salaryRows.length > 0 && (
+          <div className="glass-panel p-5">
+            <h2 className="text-sm font-semibold mb-3 text-title">Salary Summary (Latest Export: {currentMonth})</h2>
+            <div className="overflow-x-auto">
+              <table className="glass-table text-xs">
+                <thead>
+                  <tr>
+                    <th className="text-left pl-2">Employee</th>
+                    <th>Code</th>
+                    <th>Regular Hrs</th>
+                    <th>OT Hrs</th>
+                    <th>Rate</th>
+                    <th>Gross Pay</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {salaryRows.map((r, i) => (
+                    <tr key={i}>
+                      <td className="text-left pl-2 font-medium">{r.Employee}</td>
+                      <td className="text-subtle font-mono-num">{r.Code}</td>
+                      <td className="font-mono-num">{r.RegularHrs}</td>
+                      <td className="font-mono-num">{r.OTHrs}</td>
+                      <td className="font-mono-num">{r.Rate}</td>
+                      <td className="font-mono-num font-bold text-cyan-300">{r.Gross}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
       </div>
