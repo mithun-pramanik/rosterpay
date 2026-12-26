@@ -41,6 +41,11 @@ export default function App() {
   const [salaryRows, setSalaryRows] = useState<SalaryRow[]>([])
   const fileInputRef = useRef<HTMLInputElement>(null)
 
+  // Add-employee modal state (Electron does NOT support window.prompt — it throws)
+  const [showAddModal, setShowAddModal] = useState(false)
+  const [newName, setNewName] = useState("")
+  const [newRate, setNewRate] = useState("25")
+
   // Init store once on mount
   useEffect(() => {
     initStore()
@@ -77,11 +82,20 @@ export default function App() {
   }
 
   // ===== Employee handlers =====
-  const handleAddEmployee = () => {
-    const name = window.prompt("Employee name:")
-    if (!name) return
-    const rate = Number(window.prompt("Hourly rate:", "25") ?? "25")
-    const id = addEmployee({
+  const openAddModal = () => {
+    setNewName("")
+    setNewRate("25")
+    setShowAddModal(true)
+  }
+
+  const submitAddEmployee = () => {
+    const name = newName.trim()
+    if (!name) {
+      setMessage("Employee name is required.")
+      return
+    }
+    const rate = Number(newRate)
+    addEmployee({
       name,
       code: `E${(getWorkspace()?.employees.length ?? 0) + 1}`,
       hourlyRate: isNaN(rate) ? 25 : rate,
@@ -89,7 +103,8 @@ export default function App() {
       joined: new Date().toISOString().slice(0, 10),
     })
     setEmployeesState(getWorkspace()?.employees ?? [])
-    setMessage(`Added ${name} (id ${id.slice(0, 6)}…)`)
+    setShowAddModal(false)
+    setMessage(`Added ${name}.`)
   }
 
   const handleRemoveEmployee = (id: string) => {
@@ -296,7 +311,7 @@ export default function App() {
               ))}
             </select>
 
-            <button onClick={handleAddEmployee} className="glass-btn glass-btn-accent text-xs">
+            <button onClick={openAddModal} className="glass-btn glass-btn-accent text-xs">
               + Employee
             </button>
 
@@ -332,6 +347,41 @@ export default function App() {
           <div className="glass-panel px-4 py-3 text-xs flex items-center justify-between border-cyan-500/30 bg-cyan-500/10">
             <span>{message}</span>
             <button onClick={() => setMessage(null)} className="text-cyan-300 hover:text-white font-bold ml-2">✕</button>
+          </div>
+        )}
+
+        {/* Add Employee modal */}
+        {showAddModal && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
+            <div className="glass-panel p-6 w-full max-w-sm">
+              <h2 className="text-base font-semibold text-title mb-4">Add Employee</h2>
+              <label className="block text-[11px] text-subtle mb-1">Name</label>
+              <input
+                autoFocus
+                value={newName}
+                onChange={e => setNewName(e.target.value)}
+                onKeyDown={e => { if (e.key === "Enter") submitAddEmployee() }}
+                className="glass-input w-full mb-4"
+                placeholder="e.g. Rahul Sharma"
+              />
+              <label className="block text-[11px] text-subtle mb-1">Hourly rate</label>
+              <input
+                type="number"
+                min={0}
+                value={newRate}
+                onChange={e => setNewRate(e.target.value)}
+                onKeyDown={e => { if (e.key === "Enter") submitAddEmployee() }}
+                className="glass-input w-full mb-5 font-mono-num"
+              />
+              <div className="flex justify-end gap-2">
+                <button onClick={() => setShowAddModal(false)} className="glass-btn text-xs">
+                  Cancel
+                </button>
+                <button onClick={submitAddEmployee} className="glass-btn glass-btn-accent text-xs">
+                  Add
+                </button>
+              </div>
+            </div>
           </div>
         )}
 
