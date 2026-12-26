@@ -24,19 +24,20 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 20
           cache: 'npm'
 
       - name: Install dependencies
         run: npm ci
 
-      - name: Build and package (Windows)
-        if: matrix.target == 'win'
-        run: npm run electron:build
-
-      - name: Build and package (macOS)
-        if: matrix.target == 'mac'
-        run: npx electron-builder --mac zip dmg --config.mac.target=zip,dmg
+      - name: Build and package
+        run: |
+          npm run build
+          if [ "${{ matrix.target }}" == "win" ]; then
+            npx electron-builder --windows portable
+          else
+            npx electron-builder --mac zip dmg --config.mac.target=zip,dmg
+          fi
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4

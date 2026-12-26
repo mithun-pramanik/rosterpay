@@ -10,7 +10,7 @@
     "lint": "oxlint",
     "preview": "vite preview",
     "electron:dev": "concurrently \"vite\" \"wait-on http://localhost:5173 && cross-env DEV=1 electron .\"",
-    "electron:build": "npm run build && electron-builder --windows portable --mac zip"
+    "electron:build": "npm run build && electron-builder"
   },
   "dependencies": {
     "autoprefixer": "^10.7.1",
