@@ -8,6 +8,7 @@ on:
 jobs:
   build:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: windows-latest
@@ -30,14 +31,18 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Build and package
-        run: |
-          npm run build
-          if [ "${{ matrix.target }}" == "win" ]; then
-            npx electron-builder --windows portable
-          else
-            npx electron-builder --mac zip dmg --config.mac.target=zip,dmg
-          fi
+      - name: Build React App
+        run: npm run build
+
+      - name: Package Windows App
+        if: matrix.target == 'win'
+        run: npx electron-builder --windows portable
+        shell: bash
+
+      - name: Package macOS App
+        if: matrix.target == 'mac'
+        run: npx electron-builder --mac zip dmg --config.mac.target=zip,dmg
+        shell: bash
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
@@ -47,4 +52,3 @@ jobs:
             dist-electron/*.exe
             dist-electron/*.zip
             dist-electron/*.dmg
-            dist-electron/*.AppImage
