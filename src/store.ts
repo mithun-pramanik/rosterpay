@@ -1,6 +1,7 @@
 // ============ LOCAL STORAGE KEYS ============
 const WS_KEY = "rosterpay_workspace"
 const MONTHS_KEY = "rosterpay_months"
+const PAYMENTS_KEY = "rosterpay_payments"
 
 // ============ TYPES ============
 export type Shift = {
@@ -23,14 +24,25 @@ export type Employee = {
   hourlyRate: number | null // null = rate not set
   active: boolean
   joined: string // YYYY-MM-DD
+  deactivatedOn: string | null // YYYY-MM-DD the employee was deactivated; null = active or never deactivated
 }
 
 export type WorkspaceSettings = {
   otMultiplier: number
   currency: string
-  payCycle: "monthly" | "weekly"
-  pinHash: string // salted SHA-256
+  payCycle: "monthly" | "weekly" | "biweekly"
+  payWeekStart: number // 0=Sunday .. 6=Saturday — start day for weekly/biweekly pay windows
+  // Bi-weekly only: any date (YYYY-MM-DD) inside the cycle's starting week. The
+  // 14-day pay windows count from that week, so the schedule is fixed instead
+  // of floating with today. Undefined = fall back to the week of the viewing date.
+  payAnchorDate?: string
+  pinHash: string // salted hash
   salt?: string
+  // PIN recovery: the question is stored in plaintext (it's shown on the lock
+  // screen during "Forgot PIN?"); only the answer is hashed.
+  securityQuestion?: string
+  securityAnswerHash?: string
+  securityAnswerSalt?: string
 }
 
 export type Workspace = {
@@ -39,6 +51,29 @@ export type Workspace = {
   employees: Employee[]
   version: number
   updatedAt: Date
+}
+
+// How the payment was entered on the form — all other figures are derived from it.
+//   cashAmt: user typed the Cash amount   |  cashHrs: user typed Cash hours (× rate = $)
+//   acctAmt: user typed the Account amount|  acctHrs: user typed Account hours (× rate = $)
+export type PaymentInputMode = "cashAmt" | "cashHrs" | "acctAmt" | "acctHrs"
+
+// A payment adjustment saved from the Report page, keyed by pay window.
+// Cash + Account always split the Total Payment (Account = Total − Cash), so the
+// cash amount and rate are stored canonically; inputMode/inputValue record exactly
+// what the user typed so the form can be restored. paidOnTotal records the Total
+// Payment the figures were based on: when shifts are later added/edited/deleted the
+// Total changes, the stored figures become stale, and status flips to not ready
+// until the user re-applies. Optional fields keep older saved payments (without
+// them) loading unchanged, but since they carry no stamp they are treated as
+// not ready until re-applied once.
+export type PaymentAdjustment = {
+  cashPaid: number // canonical cash amount ($)
+  recalcRate: number // entered Rate ($/hr)
+  inputMode?: PaymentInputMode // which field the user typed into
+  inputValue?: number // the raw value the user typed
+  paidOnTotal?: number // Total Payment ($, hours × actual rate) at the time of saving
+  savedAt: string // ISO timestamp of when it was saved
 }
 
 // ============ STORAGE HELPERS ============
@@ -68,6 +103,7 @@ export function initStore(): Workspace {
   if (saved && saved.id && saved.employees) {
     workspace = saved
     migrateEmployees(saved.employees)
+    migrateSettings(workspace.settings)
   } else {
     workspace = createEmptyWorkspace()
     saveWorkspace()
@@ -75,13 +111,33 @@ export function initStore(): Workspace {
   return workspace
 }
 
+// Migration: older builds lacked payWeekStart or used only monthly/weekly cycles.
+function migrateSettings(settings: WorkspaceSettings): void {
+  let changed = false
+  if (typeof settings.payWeekStart !== "number" || settings.payWeekStart < 0 || settings.payWeekStart > 6) {
+    settings.payWeekStart = 0
+    changed = true
+  }
+  if (settings.payCycle !== "monthly" && settings.payCycle !== "weekly" && settings.payCycle !== "biweekly") {
+    settings.payCycle = "monthly"
+    changed = true
+  }
+  if (changed) saveWorkspace()
+}
+
 // Migration: older builds stored hourlyRate as a number; new model allows null ("rate not set").
+// Also defaults the deactivation date (added with Employee Management) so older
+// backups/workspaces load cleanly.
 function migrateEmployees(employees: Employee[]): void {
   let changed = false
   for (const emp of employees) {
     if (emp.hourlyRate === undefined || emp.hourlyRate === null) {
       if ((emp as any).hourlyRate !== null) changed = true
       emp.hourlyRate = null
+    }
+    if ((emp as any).deactivatedOn === undefined) {
+      ;(emp as any).deactivatedOn = null
+      changed = true
     }
   }
   if (changed) saveWorkspace()
@@ -95,6 +151,7 @@ function createEmptyWorkspace(): Workspace {
       otMultiplier: 1.5,
       currency: "USD",
       payCycle: "monthly",
+      payWeekStart: 0,
       pinHash: "",
       salt: "",
     },
@@ -151,6 +208,30 @@ export function removeEmployee(id: string): void {
   saveWorkspace()
 }
 
+// ============ PAYMENT ADJUSTMENTS (per pay window, persisted) ============
+// Shape: Record<payWindowKey, Record<empId, PaymentAdjustment>>
+export function getPayments(): Record<string, Record<string, PaymentAdjustment>> {
+  return getStorage<Record<string, Record<string, PaymentAdjustment>>>(PAYMENTS_KEY, {})
+}
+
+export function getPaymentsForWindow(windowKey: string): Record<string, PaymentAdjustment> {
+  return getPayments()[windowKey] ?? {}
+}
+
+export function savePaymentForWindow(windowKey: string, empId: string, adj: Omit<PaymentAdjustment, "savedAt">): void {
+  const all = getPayments()
+  if (!all[windowKey]) all[windowKey] = {}
+  all[windowKey][empId] = { ...adj, savedAt: new Date().toISOString() }
+  setStorage(PAYMENTS_KEY, all)
+}
+
+export function removePaymentForWindow(windowKey: string, empId: string): void {
+  const all = getPayments()
+  if (!all[windowKey]) return
+  delete all[windowKey][empId]
+  setStorage(PAYMENTS_KEY, all)
+}
+
 // ============ PIN ============
 export function hashPin(pin: string, salt: string): string {
   return btoa(salt + pin)
@@ -173,6 +254,39 @@ export function setPin(pin: string): void {
 export function checkPin(pin: string): boolean {
   if (!workspace?.settings?.pinHash) return true
   return verifyPin(pin, workspace.settings.pinHash, workspace.settings.salt ?? "")
+}
+
+// ===== Security question (PIN recovery) =====
+// A standard list offered in the UI; the user can also type a custom question.
+export const SECURITY_QUESTIONS = [
+  "What is your mother's maiden name?",
+  "What was the name of your first pet?",
+  "What city were you born in?",
+  "What was the make of your first car?",
+  "What was the name of your first school?",
+  "What is your favourite food?",
+]
+
+export function setSecurityQuestion(question: string, answer: string): void {
+  if (!workspace) return
+  const salt = crypto.randomUUID().slice(0, 8)
+  workspace.settings.securityQuestion = question.trim()
+  workspace.settings.securityAnswerSalt = salt
+  // Answers are compared case-insensitively and whitespace-collapsed so "Foo Bar" matches "foo  bar".
+  workspace.settings.securityAnswerHash = hashPin(answer.trim().toLowerCase().replace(/\s+/g, " "), salt)
+  workspace.version++
+  workspace.updatedAt = new Date()
+  saveWorkspace()
+}
+
+export function getSecurityQuestion(): string | null {
+  return workspace?.settings?.securityQuestion?.trim() || null
+}
+
+export function checkSecurityAnswer(answer: string): boolean {
+  const { securityAnswerHash, securityAnswerSalt } = workspace?.settings ?? {}
+  if (!securityAnswerHash) return false
+  return hashPin(answer.trim().toLowerCase().replace(/\s+/g, " "), securityAnswerSalt ?? "") === securityAnswerHash
 }
 
 // ============ ROSTER MONTH ============
@@ -204,6 +318,14 @@ export function deleteMonth(ym: string): void {
     workspace.updatedAt = new Date()
     saveWorkspace()
   }
+}
+
+// ============ SETTINGS ============
+export function updateSettings(partial: Partial<Omit<WorkspaceSettings, "pinHash" | "salt">>): void {
+  if (!workspace) return
+  Object.assign(workspace.settings, partial)
+  workspace.updatedAt = new Date()
+  saveWorkspace()
 }
 
 // ============ SHIFT CRUD (multiple shifts per employee per day) ============
@@ -254,6 +376,19 @@ export function removeShift(ym: string, empId: string, day: string, shiftId: str
   return true
 }
 
+// Replace all shifts for one employee-day with a fresh list (used by the Timesheet
+// Entry form, which loads the existing day into the form and saves it back whole).
+export function replaceShifts(ym: string, empId: string, day: string, shifts: { in: string; out: string }[]): void {
+  if (!workspace) return
+  const months = getMonthsMap()
+  if (!months[ym]) months[ym] = { days: {}, version: 0, updatedAt: new Date() }
+  const month = months[ym]
+  if (!month.days[empId]) month.days[empId] = {}
+  month.days[empId][day] = shifts.map(s => ({ id: crypto.randomUUID(), in: s.in, out: s.out, note: "" }))
+  month.updatedAt = new Date()
+  setStorage(MONTHS_KEY, months)
+}
+
 // Duration in hours (decimal) for one shift; overnight (out < in) crosses midnight.
 export function shiftHours(sin: string, sout: string): number {
   if (!sin || !sout) return 0
@@ -285,15 +420,47 @@ export function hoursInRange(
   return { hours, shifts }
 }
 
+// All shifts for every employee within an inclusive calendar date range (e.g. a pay window
+// that spans two months). Returns per-employee, per-day shift lists.
+export function getShiftsBetween(fromISO: string, toISO: string): {
+  empId: string
+  day: string // YYYY-MM-DD
+  shift: Shift
+  hours: number
+}[] {
+  const months = getMonthsMap()
+  const out: { empId: string; day: string; shift: Shift; hours: number }[] = []
+  const cursor = new Date(fromISO + "T00:00:00")
+  const end = new Date(toISO + "T00:00:00")
+  while (cursor <= end) {
+    const y = cursor.getFullYear()
+    const m = cursor.getMonth() + 1
+    const d = cursor.getDate()
+    const ym = `${y}-${String(m).padStart(2, "0")}`
+    const dayKey = String(d)
+    const iso = `${ym}-${String(d).padStart(2, "0")}`
+    const empDays = months[ym]?.days ?? {}
+    for (const empId of Object.keys(empDays)) {
+      for (const shift of empDays[empId]?.[dayKey] ?? []) {
+        out.push({ empId, day: iso, shift, hours: shiftHours(shift.in, shift.out) })
+      }
+    }
+    cursor.setDate(cursor.getDate() + 1)
+  }
+  return out
+}
+
 // ============ BACKUP EXPORT & IMPORT (Cross-machine Windows ⇄ Mac) ============
 export function exportBackupJson(): string {
   const ws = getStorage(WS_KEY, null)
   const months = getStorage(MONTHS_KEY, {})
+  const payments = getStorage(PAYMENTS_KEY, {})
   const backup = {
-    version: 2, // v2: Shift[] per day + nullable hourlyRate
+    version: 3, // v3: includes payment adjustments per pay window
     exportedAt: new Date().toISOString(),
     workspace: ws,
     months: months,
+    payments: payments,
   }
   return JSON.stringify(backup, null, 2)
 }
@@ -306,11 +473,35 @@ export function importBackupJson(jsonString: string): boolean {
     if (data.months && typeof data.months === "object") {
       setStorage(MONTHS_KEY, data.months)
     }
+    if (data.payments && typeof data.payments === "object") {
+      setStorage(PAYMENTS_KEY, data.payments)
+    }
     workspace = data.workspace
+    if (workspace?.settings) migrateSettings(workspace.settings)
+    if (workspace?.employees) migrateEmployees(workspace.employees)
     return true
   } catch {
     return false
   }
+}
+
+// ============ FACTORY RESET ============
+// Wipes every persisted key — the workspace (employees, PIN hash, security
+// question), all roster months, all payment adjustments and the sound-effect
+// preference — and re-initializes an empty in-memory workspace. The app
+// returns to its first-run state: the next launch asks for a new PIN. There is
+// no undo.
+export function factoryReset(): void {
+  try {
+    localStorage.removeItem(WS_KEY)
+    localStorage.removeItem(MONTHS_KEY)
+    localStorage.removeItem(PAYMENTS_KEY)
+    localStorage.removeItem("rosterpay_sound")
+  } catch {
+    // storage unavailable — nothing more we can do
+  }
+  workspace = createEmptyWorkspace()
+  saveWorkspace()
 }
 
 // ============ SYNC / QUEUE (No-op desktop mode) ============
@@ -337,21 +528,61 @@ export type SummaryRow = {
 }
 
 export async function exportExcel(
-  detailRows: DetailRow[],
-  summaryRows: SummaryRow[],
-  filename = "roster"
+  detailRows: Record<string, any>[],
+  summaryRows: Record<string, any>[],
+  filename = "roster",
+  detailSheetName = "Shift Detail",
+  summarySheetName = "Employee Summary"
 ): Promise<void> {
-  const { default: XLSX } = await import("xlsx")
+  const mod = await import("xlsx")
+  // Handle both CJS and ESM interop: default may be undefined depending on bundler
+  const XLSX: typeof import("xlsx") = ((mod as any).default ?? mod) as typeof import("xlsx")
   const workbook = XLSX.utils.book_new()
   const detailSheet = XLSX.utils.json_to_sheet(
-    detailRows.length ? detailRows : [{ Employee: "—", Date: "—", "Shift Start": "—", "Shift End": "—", "Hours (h)": 0, "Hourly Rate": "—", "Total $": "—" }]
+    detailRows.length ? detailRows : [{ Employee: "—" }]
   )
   const summarySheet = XLSX.utils.json_to_sheet(
-    summaryRows.length ? summaryRows : [{ Employee: "—", "Total Hours": 0, "Total $": "—", Note: "No shifts in selected range" }]
+    summaryRows.length ? summaryRows : [{ Employee: "—" }]
   )
-  XLSX.utils.book_append_sheet(workbook, detailSheet, "Shift Detail")
-  XLSX.utils.book_append_sheet(workbook, summarySheet, "Employee Summary")
+  XLSX.utils.book_append_sheet(workbook, detailSheet, detailSheetName)
+  XLSX.utils.book_append_sheet(workbook, summarySheet, summarySheetName)
 
+  const out = XLSX.write(workbook, { bookType: "xlsx", type: "array" })
+  const blob = new Blob([out], { type: "application/octet-stream" })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement("a")
+  a.href = url
+  a.download = `${filename}-${new Date().toISOString().slice(0, 10)}.xlsx`
+  a.click()
+  URL.revokeObjectURL(url)
+}
+
+// Report export: single sheet with a title block (title + generated timestamp),
+// then the user-selected columns as header + data rows.
+export async function exportReportExcel(
+  header: string[],
+  rows: (string | number)[][],
+  filename: string,
+  title: string,
+  meta: string
+): Promise<void> {
+  const mod = await import("xlsx")
+  // Handle both CJS and ESM interop: default may be undefined depending on bundler
+  const XLSX: typeof import("xlsx") = ((mod as any).default ?? mod) as typeof import("xlsx")
+  const workbook = XLSX.utils.book_new()
+
+  // Row 1: title, Row 2: generated timestamp, Row 3: blank spacer, Row 4: header, then data
+  const aoa: (string | number)[][] = [[title], [meta], [], header, ...rows]
+  const sheet = XLSX.utils.aoa_to_sheet(aoa)
+  if (header.length > 1) {
+    sheet["!merges"] = [
+      { s: { r: 0, c: 0 }, e: { r: 0, c: header.length - 1 } },
+      { s: { r: 1, c: 0 }, e: { r: 1, c: header.length - 1 } },
+    ]
+  }
+  sheet["!cols"] = header.map(h => ({ wch: Math.max(14, String(h).length + 4) }))
+
+  XLSX.utils.book_append_sheet(workbook, sheet, "Report")
   const out = XLSX.write(workbook, { bookType: "xlsx", type: "array" })
   const blob = new Blob([out], { type: "application/octet-stream" })
   const url = URL.createObjectURL(blob)
