@@ -13,8 +13,6 @@ jobs:
         include:
           - os: windows-latest
             target: win
-          - os: macos-14
-            target: mac
           - os: macos-15
             target: mac
           - os: macos-latest
