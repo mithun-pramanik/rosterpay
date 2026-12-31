@@ -59,19 +59,18 @@ export type Workspace = {
 export type PaymentInputMode = "cashAmt" | "cashHrs" | "acctAmt" | "acctHrs"
 
 // A payment adjustment saved from the Report page, keyed by pay window.
-// Cash + Account always split the Total Payment (Account = Total − Cash), so the
-// cash amount and rate are stored canonically; inputMode/inputValue record exactly
-// what the user typed so the form can be restored. paidOnTotal records the Total
-// Payment the figures were based on: when shifts are later added/edited/deleted the
+// Cash and Account are entered separately by the user; Paid Hours is derived as
+// (Total Payment - Cash - Account) / Rate. The stored fields are the canonical
+// cashPaid, accountPaid, and recalcRate. paidOnTotal records the Total Payment
+// the figures were based on: when shifts are later added/edited/deleted the
 // Total changes, the stored figures become stale, and status flips to not ready
 // until the user re-applies. Optional fields keep older saved payments (without
 // them) loading unchanged, but since they carry no stamp they are treated as
 // not ready until re-applied once.
 export type PaymentAdjustment = {
   cashPaid: number // canonical cash amount ($)
+  accountPaid: number // canonical account/online pay amount ($)
   recalcRate: number // entered Rate ($/hr)
-  inputMode?: PaymentInputMode // which field the user typed into
-  inputValue?: number // the raw value the user typed
   paidOnTotal?: number // Total Payment ($, hours × actual rate) at the time of saving
   savedAt: string // ISO timestamp of when it was saved
 }
@@ -102,12 +101,24 @@ export function initStore(): Workspace {
   const saved = getStorage<Workspace>(WS_KEY, createEmptyWorkspace())
   if (saved && saved.id && saved.employees) {
     workspace = saved
-    migrateEmployees(saved.employees)
+    // A workspace persisted by an older/partial build can be missing `settings`
+    // (or hold a non-object there); migrateSettings would throw on it and take
+    // the whole app down at startup. Repair in place instead.
+    if (!workspace.settings || typeof workspace.settings !== "object") {
+      workspace.settings = createEmptyWorkspace().settings
+    }
+    if (!Array.isArray(workspace.employees)) {
+      workspace.employees = []
+    }
+    migrateEmployees(workspace.employees)
     migrateSettings(workspace.settings)
   } else {
     workspace = createEmptyWorkspace()
     saveWorkspace()
   }
+  // Self-heal legacy roster data (non-array day values) once at startup, before
+  // any UI code can iterate it.
+  migrateMonthsData()
   return workspace
 }
 
@@ -333,8 +344,22 @@ function getMonthsMap(): Record<string, RosterMonth> {
   return getStorage<Record<string, RosterMonth>>(MONTHS_KEY, {})
 }
 
+// Legacy builds of the app stored ONE shift object per employee-day instead of a
+// Shift[] array; other stale/corrupt states can hold anything. Iterating a raw
+// stored value with for...of / .map throws "TypeError: object is not iterable"
+// and unmounts the whole React tree — the packaged exe's black screen after
+// login. Normalize every read: arrays pass through, a lone shift object is
+// wrapped, anything else (null, a string, a number) becomes an empty list.
+function asShiftList(value: unknown): Shift[] {
+  if (Array.isArray(value)) return value.filter(Boolean) as Shift[]
+  if (value && typeof value === "object" && (("in" in (value as object)) || ("out" in (value as object)))) {
+    return [value as Shift] // legacy single-shift-per-day shape
+  }
+  return []
+}
+
 export function getShifts(ym: string, empId: string, day: string): Shift[] {
-  return getMonthsMap()[ym]?.days?.[empId]?.[day] ?? []
+  return asShiftList(getMonthsMap()[ym]?.days?.[empId]?.[day])
 }
 
 export function addShift(ym: string, empId: string, day: string, sin: string, sout: string, note = ""): Shift | null {
@@ -343,7 +368,10 @@ export function addShift(ym: string, empId: string, day: string, sin: string, so
   if (!months[ym]) months[ym] = { days: {}, version: 0, updatedAt: new Date() }
   const month = months[ym]
   if (!month.days[empId]) month.days[empId] = {}
-  if (!month.days[empId][day]) month.days[empId][day] = []
+  // Normalize a legacy non-array day value (e.g. a single shift object) into a
+  // fresh array so push() can't throw "push is not a function" and the old
+  // entries aren't silently replaced by an object the UI can't iterate.
+  month.days[empId][day] = asShiftList(month.days[empId][day])
   const shift: Shift = { id: crypto.randomUUID(), in: sin, out: sout, note }
   month.days[empId][day].push(shift)
   month.updatedAt = new Date()
@@ -353,8 +381,8 @@ export function addShift(ym: string, empId: string, day: string, sin: string, so
 
 export function updateShift(ym: string, empId: string, day: string, shiftId: string, patch: Partial<Omit<Shift, "id">>): boolean {
   const months = getMonthsMap()
-  const list = months[ym]?.days?.[empId]?.[day]
-  if (!list) return false
+  const list = asShiftList(months[ym]?.days?.[empId]?.[day])
+  if (!list.length) return false
   const shift = list.find((s: Shift) => s.id === shiftId)
   if (!shift) return false
   Object.assign(shift, patch)
@@ -365,12 +393,19 @@ export function updateShift(ym: string, empId: string, day: string, shiftId: str
 
 export function removeShift(ym: string, empId: string, day: string, shiftId: string): boolean {
   const months = getMonthsMap()
-  const list = months[ym]?.days?.[empId]?.[day]
-  if (!list) return false
+  const list = asShiftList(months[ym]?.days?.[empId]?.[day])
+  if (!list.length) return false
   const idx = list.findIndex((s: Shift) => s.id === shiftId)
   if (idx === -1) return false
-  list.splice(idx, 1)
-  if (list.length === 0) delete months[ym].days[empId][day]
+  // Find the raw stored value: a plain splice only works when it was an array.
+  const raw = months[ym]?.days?.[empId]?.[day]
+  if (Array.isArray(raw)) {
+    raw.splice(idx, 1)
+    if (raw.length === 0) delete months[ym].days[empId][day]
+  } else {
+    // Legacy single-object day: removing its only shift clears the day.
+    delete months[ym].days[empId][day]
+  }
   months[ym].updatedAt = new Date()
   setStorage(MONTHS_KEY, months)
   return true
@@ -411,7 +446,7 @@ export function hoursInRange(
   const shifts: { day: string; in: string; out: string; hours: number }[] = []
   for (let d = fromDay; d <= toDay; d++) {
     const key = String(d)
-    for (const s of days[key] ?? []) {
+    for (const s of asShiftList(days[key])) {
       const h = shiftHours(s.in, s.out)
       hours += h
       shifts.push({ day: key, in: s.in, out: s.out, hours: h })
@@ -441,7 +476,7 @@ export function getShiftsBetween(fromISO: string, toISO: string): {
     const iso = `${ym}-${String(d).padStart(2, "0")}`
     const empDays = months[ym]?.days ?? {}
     for (const empId of Object.keys(empDays)) {
-      for (const shift of empDays[empId]?.[dayKey] ?? []) {
+      for (const shift of asShiftList(empDays[empId]?.[dayKey])) {
         out.push({ empId, day: iso, shift, hours: shiftHours(shift.in, shift.out) })
       }
     }
@@ -509,6 +544,31 @@ export function queueWrite() {}
 export function flushQueue() {}
 export function setupOnlineTracker() {}
 
+// One-time data migration: rewrite any legacy month entries whose day values are
+// not arrays (older builds stored a single shift object per day) into the current
+// Shift[] shape. Runs after initStore so the packaged exe — whose file:// origin
+// carries data from a previous GitHub-sourced build — self-heals on first launch
+// instead of relying on read-time normalization forever.
+function migrateMonthsData(): void {
+  const months = getStorage<Record<string, RosterMonth>>(MONTHS_KEY, {})
+  let changed = false
+  for (const ym of Object.keys(months)) {
+    const month = months[ym]
+    if (!month || typeof month !== "object" || !month.days || typeof month.days !== "object") continue
+    for (const empId of Object.keys(month.days)) {
+      const empDays = month.days[empId]
+      if (!empDays || typeof empDays !== "object") continue
+      for (const day of Object.keys(empDays)) {
+        const raw = empDays[day]
+        if (Array.isArray(raw)) continue
+        empDays[day] = asShiftList(raw)
+        changed = true
+      }
+    }
+  }
+  if (changed) setStorage(MONTHS_KEY, months)
+}
+
 // ============ EXCEL EXPORT ============
 export type DetailRow = {
   Employee: string
@@ -527,23 +587,144 @@ export type SummaryRow = {
   Note?: string
 }
 
+/**
+ * Standard colors for eye-catching report
+ */
+const COLORS = {
+  headerBg: "1E293B", // Slate 800
+  headerText: "FFFFFF",
+  titleText: "1E293B",
+  metaText: "475569", // Slate 600
+  alternateBg: "F1F5F9", // Slate 100
+  totalBg: "E2E8F0", // Slate 200
+  border: "CBD5E1", // Slate 300
+}
+
+/**
+ * Common styles
+ */
+const STYLES = {
+  title: {
+    font: { bold: true, size: 16, color: { rgb: COLORS.titleText } },
+    alignment: { horizontal: "center" as const, vertical: "center" as const },
+  },
+  meta: {
+    font: { size: 10, color: { rgb: COLORS.metaText } },
+    alignment: { horizontal: "center" as const, vertical: "center" as const },
+  },
+  header: {
+    fill: { fgColor: { rgb: COLORS.headerBg } },
+    font: { bold: true, color: { rgb: COLORS.headerText } },
+    alignment: { horizontal: "center" as const, vertical: "center" as const },
+    border: {
+      top: { style: "thin", color: { rgb: COLORS.border } },
+      bottom: { style: "thin", color: { rgb: COLORS.border } },
+      left: { style: "thin", color: { rgb: COLORS.border } },
+      right: { style: "thin", color: { rgb: COLORS.border } },
+    },
+  },
+  cell: {
+    alignment: { vertical: "center" as const },
+    border: {
+      top: { style: "thin", color: { rgb: COLORS.border } },
+      bottom: { style: "thin", color: { rgb: COLORS.border } },
+      left: { style: "thin", color: { rgb: COLORS.border } },
+      right: { style: "thin", color: { rgb: COLORS.border } },
+    },
+  },
+  cellAlt: {
+    fill: { fgColor: { rgb: COLORS.alternateBg } },
+    alignment: { vertical: "center" as const },
+    border: {
+      top: { style: "thin", color: { rgb: COLORS.border } },
+      bottom: { style: "thin", color: { rgb: COLORS.border } },
+      left: { style: "thin", color: { rgb: COLORS.border } },
+      right: { style: "thin", color: { rgb: COLORS.border } },
+    },
+  },
+  total: {
+    fill: { fgColor: { rgb: COLORS.totalBg } },
+    font: { bold: true },
+    alignment: { vertical: "center" as const },
+    border: {
+      top: { style: "thin", color: { rgb: COLORS.border } },
+      bottom: { style: "thin", color: { rgb: COLORS.border } },
+      left: { style: "thin", color: { rgb: COLORS.border } },
+      right: { style: "thin", color: { rgb: COLORS.border } },
+    },
+  },
+}
+
+function applyTableStyles(sheet: any, startRow: number, numCols: number) {
+  const range = (sheet["!ref"] || "A1:A1") as string
+  const lastRowNum = parseInt(range.split(":")[1].replace(/[^0-9]/g, ""), 10)
+
+  for (let r = startRow; r <= lastRowNum; r++) {
+    for (let c = 0; c < numCols; c++) {
+      const cellRef = String.fromCharCode(65 + c) + r
+      if (!sheet[cellRef]) continue
+
+      if (r === startRow) {
+        sheet[cellRef].s = STYLES.header
+      } else if (r === lastRowNum && (sheet[cellRef].v === "Total" || sheet[cellRef].v === "TOTAL")) {
+        // Apply total style to the whole row if it's a total row
+        for (let tc = 0; tc < numCols; tc++) {
+          const tCellRef = String.fromCharCode(65 + tc) + r
+          if (sheet[tCellRef]) sheet[tCellRef].s = STYLES.total
+        }
+        break
+      } else {
+        const isAlt = (r - startRow) % 2 === 0
+        sheet[cellRef].s = isAlt ? STYLES.cellAlt : STYLES.cell
+      }
+    }
+  }
+}
+
 export async function exportExcel(
   detailRows: Record<string, any>[],
   summaryRows: Record<string, any>[],
-  filename = "roster",
+  filename: string,
+  title: string,
+  meta: string,
   detailSheetName = "Shift Detail",
   summarySheetName = "Employee Summary"
 ): Promise<void> {
-  const mod = await import("xlsx")
-  // Handle both CJS and ESM interop: default may be undefined depending on bundler
-  const XLSX: typeof import("xlsx") = ((mod as any).default ?? mod) as typeof import("xlsx")
+  const mod = await import("xlsx-js-style")
+  const XLSX: any = (mod as any).default ?? mod
   const workbook = XLSX.utils.book_new()
-  const detailSheet = XLSX.utils.json_to_sheet(
-    detailRows.length ? detailRows : [{ Employee: "—" }]
-  )
-  const summarySheet = XLSX.utils.json_to_sheet(
-    summaryRows.length ? summaryRows : [{ Employee: "—" }]
-  )
+
+  // Helper to create styled sheet with title block
+  const createStyledSheet = (dataRows: Record<string, any>[], sheetTitle: string) => {
+    const keys = dataRows.length ? Object.keys(dataRows[0]) : ["—"]
+    const header = keys
+    const data = dataRows.map(row => keys.map(k => row[k]))
+
+    const aoa = [[title], [meta], [], [sheetTitle], header, ...data]
+    const sheet = XLSX.utils.aoa_to_sheet(aoa)
+
+    const numCols = header.length
+    sheet["!merges"] = [
+      { s: { r: 0, c: 0 }, e: { r: 0, c: numCols - 1 } }, // Title
+      { s: { r: 1, c: 0 }, e: { r: 1, c: numCols - 1 } }, // Meta
+      { s: { r: 3, c: 0 }, e: { r: 3, c: numCols - 1 } }, // Sheet Subtitle
+    ]
+
+    // Title & Meta styles
+    sheet["A1"].s = STYLES.title
+    sheet["A2"].s = STYLES.meta
+    sheet["A4"].s = { ...STYLES.header, fill: { fgColor: { rgb: "475569" } } } // Darker gray for subtitle
+
+    // Table styles (starting at row 5)
+    applyTableStyles(sheet, 5, numCols)
+
+    sheet["!cols"] = header.map(h => ({ wch: Math.max(12, String(h).length + 4) }))
+    return sheet
+  }
+
+  const detailSheet = createStyledSheet(detailRows, "Detailed Shift Log")
+  const summarySheet = createStyledSheet(summaryRows, "Employee Totals Summary")
+
   XLSX.utils.book_append_sheet(workbook, detailSheet, detailSheetName)
   XLSX.utils.book_append_sheet(workbook, summarySheet, summarySheetName)
 
@@ -552,7 +733,7 @@ export async function exportExcel(
   const url = URL.createObjectURL(blob)
   const a = document.createElement("a")
   a.href = url
-  a.download = `${filename}-${new Date().toISOString().slice(0, 10)}.xlsx`
+  a.download = `${filename}.xlsx`
   a.click()
   URL.revokeObjectURL(url)
 }
@@ -566,20 +747,29 @@ export async function exportReportExcel(
   title: string,
   meta: string
 ): Promise<void> {
-  const mod = await import("xlsx")
-  // Handle both CJS and ESM interop: default may be undefined depending on bundler
-  const XLSX: typeof import("xlsx") = ((mod as any).default ?? mod) as typeof import("xlsx")
+  const mod = await import("xlsx-js-style")
+  const XLSX: any = (mod as any).default ?? mod
   const workbook = XLSX.utils.book_new()
 
   // Row 1: title, Row 2: generated timestamp, Row 3: blank spacer, Row 4: header, then data
   const aoa: (string | number)[][] = [[title], [meta], [], header, ...rows]
   const sheet = XLSX.utils.aoa_to_sheet(aoa)
-  if (header.length > 1) {
+  const numCols = header.length
+
+  if (numCols > 1) {
     sheet["!merges"] = [
-      { s: { r: 0, c: 0 }, e: { r: 0, c: header.length - 1 } },
-      { s: { r: 1, c: 0 }, e: { r: 1, c: header.length - 1 } },
+      { s: { r: 0, c: 0 }, e: { r: 0, c: numCols - 1 } },
+      { s: { r: 1, c: 0 }, e: { r: 1, c: numCols - 1 } },
     ]
   }
+
+  // Styles
+  if (sheet["A1"]) sheet["A1"].s = STYLES.title
+  if (sheet["A2"]) sheet["A2"].s = STYLES.meta
+
+  // Table styles (starting at row 4)
+  applyTableStyles(sheet, 4, numCols)
+
   sheet["!cols"] = header.map(h => ({ wch: Math.max(14, String(h).length + 4) }))
 
   XLSX.utils.book_append_sheet(workbook, sheet, "Report")
@@ -588,7 +778,7 @@ export async function exportReportExcel(
   const url = URL.createObjectURL(blob)
   const a = document.createElement("a")
   a.href = url
-  a.download = `${filename}-${new Date().toISOString().slice(0, 10)}.xlsx`
+  a.download = `${filename}.xlsx`
   a.click()
   URL.revokeObjectURL(url)
 }
