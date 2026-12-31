@@ -38,12 +38,12 @@ jobs:
 
       - name: Package Windows App
         if: matrix.target == 'win'
-        run: npx electron-builder --windows portable
+        run: npx electron-builder --win --publish never
         shell: bash
 
       - name: Package macOS App
         if: matrix.target == 'mac'
-        run: npx electron-builder --mac zip dmg --config.mac.target=zip,dmg
+        run: npx electron-builder --mac --publish never
         shell: bash
 
       - name: Upload artifacts
