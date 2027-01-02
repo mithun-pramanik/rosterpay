@@ -11,6 +11,7 @@ mac:
     - zip
     - dmg
   category: public.app-category.finance
+  minOS: "10.15"
 win:
   target:
     - portable
