@@ -47,12 +47,14 @@ jobs:
 
       - name: Get current version
         id: current_version
+        shell: bash
         run: |
           VERSION=$(node -p "require('./package.json').version")
           echo "version=$VERSION" >> $GITHUB_OUTPUT
 
       - name: Calculate new version
         id: new_version
+        shell: bash
         run: |
           VERSION="${{ steps.current_version.outputs.version }}"
           IFS='.' read -r MAJOR MINOR PATCH <<< "$VERSION"
@@ -74,21 +76,24 @@ jobs:
           echo "version=$NEW_VERSION" >> $GITHUB_OUTPUT
 
       - name: Update package.json version
+        shell: bash
         run: |
           npm version ${{ steps.new_version.outputs.version }} --no-git-tag-version
 
       - name: Build React App
+        shell: bash
         run: npm run build
 
       - name: Package Windows App
-        run: npx electron-builder --win --publish never
         shell: bash
+        run: npx electron-builder --win --publish never
 
       - name: Package macOS App
-        run: npx electron-builder --mac --publish never
         shell: bash
+        run: npx electron-builder --mac --publish never
 
       - name: Create Git Tag
+        shell: bash
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
